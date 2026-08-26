@@ -26,6 +26,44 @@ The optional positional argument selects a build directory:
 $ cmake-ls out/debug
 ```
 
+Use `--long` (or `-l`) to add a description derived from each target's CMake
+type. In the default plain format, fields are separated by a tab:
+
+```console
+$ cmake-ls --long
+app     executable
+core    static library
+generate        utility target
+```
+
+Select the table format for a human-friendly view:
+
+```console
+$ cmake-ls --long --format table
+╭──────────┬────────────────╮
+│ Target   │ Description    │
+├──────────┼────────────────┤
+│ app      │ executable     │
+│ core     │ static library │
+│ generate │ utility target │
+╰──────────┴────────────────╯
+```
+
+CMake's File API does not provide arbitrary free-form descriptions for
+targets, so the description identifies whether a target is an executable,
+one of the library kinds, or a utility target.
+
+For structured output, combine the long listing with CSV and pipe it into
+Nushell's `from csv`:
+
+```console
+$ cmake-ls --long --format csv | from csv
+```
+
+CSV output applies standard quoting. Without `--long`, plain, table, and CSV
+output contain only target names; with `--long`, they also contain target
+descriptions. The two options can therefore be composed independently.
+
 When it is omitted, `cmake-ls` uses the first configured build tree found at
 `./build`, `./build/debug`, or `./build/release`, in that order.
 

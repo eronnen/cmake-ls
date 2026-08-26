@@ -3,7 +3,6 @@
 mod file_api;
 mod process;
 
-use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 
@@ -13,6 +12,15 @@ use crate::error::Error;
 const CACHE_FILE: &str = "CMakeCache.txt";
 const QUERY_DIRECTORY: [&str; 5] = [".cmake", "api", "v1", "query", "client-cmake-ls"];
 const QUERY_FILES: [&str; 2] = ["cmakeFiles-v1", "codemodel-v2"];
+
+/// A buildable target reported by the `CMake` File API.
+#[derive(Debug)]
+pub struct Target {
+    /// The target name accepted by `cmake --build --target`.
+    pub name: String,
+    /// A human-readable description derived from the target type.
+    pub description: String,
+}
 
 /// A handle to a `CMake` build tree.
 pub struct BuildTree<'a> {
@@ -25,12 +33,12 @@ impl<'a> BuildTree<'a> {
         Self { build_dir }
     }
 
-    /// Query the build tree for its sorted, unique buildable target names.
+    /// Query the build tree for its sorted, unique buildable targets.
     pub fn targets(
         &self,
         refresh: bool,
         cancellation: &Cancellation,
-    ) -> Result<BTreeSet<String>, Error> {
+    ) -> Result<Vec<Target>, Error> {
         self.prepare_query()?;
         cancellation.checkpoint()?;
 

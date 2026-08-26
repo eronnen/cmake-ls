@@ -84,6 +84,10 @@ pub enum Error {
     /// Writing the target list failed.
     #[error("failed to write target list to stdout: {0}")]
     WriteStdout(#[source] io::Error),
+
+    /// Encoding the target list as CSV failed.
+    #[error("failed to encode target list as CSV: {0}")]
+    WriteCsv(#[source] csv::Error),
 }
 
 impl Error {
@@ -99,6 +103,11 @@ impl Error {
     /// Construct a stdout error.
     pub const fn write_stdout(source: io::Error) -> Self {
         Self::WriteStdout(source)
+    }
+
+    /// Construct a CSV output error.
+    pub const fn write_csv(source: csv::Error) -> Self {
+        Self::WriteCsv(source)
     }
 
     /// Whether this error can result from `CMake` replacing reply files concurrently.
@@ -120,9 +129,13 @@ impl Error {
 
     /// Whether the output consumer closed its pipe.
     pub fn is_broken_pipe(&self) -> bool {
-        matches!(
-            self,
-            Self::WriteStdout(source) if source.kind() == io::ErrorKind::BrokenPipe
-        )
+        match self {
+            Self::WriteStdout(source) => source.kind() == io::ErrorKind::BrokenPipe,
+            Self::WriteCsv(source) => matches!(
+                source.kind(),
+                csv::ErrorKind::Io(source) if source.kind() == io::ErrorKind::BrokenPipe
+            ),
+            _ => false,
+        }
     }
 }

@@ -78,6 +78,122 @@ fn accepts_an_explicit_build_directory_with_spaces() {
 }
 
 #[test]
+fn long_plain_listing_includes_target_descriptions() {
+    let project = TestProject::configured();
+
+    let output = project
+        .command()
+        .arg("--long")
+        .output()
+        .expect("run cmake-ls");
+
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");
+    let targets: Vec<_> = stdout.lines().collect();
+    for expected in [
+        "app\texecutable",
+        "core\tstatic library",
+        "generate\tutility target",
+    ] {
+        assert!(
+            targets.contains(&expected),
+            "long target list does not contain `{expected}`: {targets:?}"
+        );
+    }
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn long_table_listing_includes_target_descriptions() {
+    let project = TestProject::configured();
+
+    let output = project
+        .command()
+        .args(["--long", "--format", "table"])
+        .output()
+        .expect("run cmake-ls");
+
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");
+    assert!(stdout.contains('╭'));
+    assert!(stdout.contains("Target"));
+    assert!(stdout.contains("Description"));
+    for (name, description) in [
+        ("app", "executable"),
+        ("core", "static library"),
+        ("generate", "utility target"),
+    ] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains(name) && line.contains(description)),
+            "long target table does not contain `{name}` with description `{description}`:\n{stdout}"
+        );
+    }
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn long_csv_output_is_nushell_compatible() {
+    let project = TestProject::configured();
+
+    let short_output = project
+        .command()
+        .args(["--format", "csv"])
+        .output()
+        .expect("run cmake-ls");
+
+    assert_success(&short_output);
+    let mut short_reader = csv::Reader::from_reader(short_output.stdout.as_slice());
+    assert!(
+        short_reader
+            .headers()
+            .expect("short CSV headers")
+            .iter()
+            .eq(["name"])
+    );
+    assert!(
+        short_reader
+            .records()
+            .all(|record| { record.expect("short CSV record").iter().count() == 1 })
+    );
+
+    let output = project
+        .command()
+        .args(["--long", "--format", "csv"])
+        .output()
+        .expect("run cmake-ls");
+
+    assert_success(&output);
+    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+    assert!(
+        reader
+            .headers()
+            .expect("CSV headers")
+            .iter()
+            .eq(["name", "description"])
+    );
+    let targets: Vec<_> = reader
+        .records()
+        .map(|record| {
+            let record = record.expect("CSV record");
+            (record[0].to_owned(), record[1].to_owned())
+        })
+        .collect();
+    for expected in [
+        ("app".to_owned(), "executable".to_owned()),
+        ("core".to_owned(), "static library".to_owned()),
+        ("generate".to_owned(), "utility target".to_owned()),
+    ] {
+        assert!(
+            targets.contains(&expected),
+            "CSV target list does not contain `{expected:?}`: {targets:?}"
+        );
+    }
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn treats_a_closed_stdout_pipe_as_normal_termination() {
     let project = TestProject::configured();
     let mut child = project

@@ -8,12 +8,21 @@ use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser as _;
+use clap::{Parser as _, ValueEnum};
+use tabled::{builder::Builder, settings::Style};
 
 use crate::cancellation::Cancellation;
 use crate::error::Error;
 
 const DEFAULT_BUILD_DIRECTORIES: [&str; 3] = ["build", "build/debug", "build/release"];
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Plain,
+    Table,
+    Csv,
+}
 
 #[derive(Debug, clap::Parser)]
 #[command(
@@ -24,6 +33,18 @@ struct Cli {
     /// Regenerate the File API reply even when the existing reply is current.
     #[arg(long, help = "Regenerate the File API reply before listing targets")]
     pub refresh: bool,
+
+    /// Include a human-readable target type after each target name.
+    #[arg(
+        short = 'l',
+        long = "long",
+        help = "Include a description of each target"
+    )]
+    pub descriptions: bool,
+
+    /// Select the target-list output format.
+    #[arg(long, value_enum, value_name = "FORMAT")]
+    pub format: Option<OutputFormat>,
 
     /// Existing `CMake` build directory. If omitted, searches common locations.
     #[arg(
@@ -71,9 +92,61 @@ fn run(cli: &Cli, cancellation: &Cancellation) -> Result<(), Error> {
     let stdout = io::stdout();
     let mut output = BufWriter::new(stdout.lock());
 
-    for target in targets {
-        cancellation.checkpoint()?;
-        writeln!(output, "{target}").map_err(Error::write_stdout)?;
+    match cli.format.unwrap_or_default() {
+        OutputFormat::Plain => {
+            for target in targets {
+                cancellation.checkpoint()?;
+                if cli.descriptions {
+                    writeln!(output, "{}\t{}", target.name, target.description)
+                        .map_err(Error::write_stdout)?;
+                } else {
+                    writeln!(output, "{}", target.name).map_err(Error::write_stdout)?;
+                }
+            }
+        }
+        OutputFormat::Table => {
+            let mut builder = Builder::default();
+            if cli.descriptions {
+                builder.push_record(["Target", "Description"]);
+                for target in &targets {
+                    cancellation.checkpoint()?;
+                    builder.push_record([target.name.as_str(), target.description.as_str()]);
+                }
+            } else {
+                builder.push_record(["Target"]);
+                for target in &targets {
+                    cancellation.checkpoint()?;
+                    builder.push_record([target.name.as_str()]);
+                }
+            }
+            let mut table = builder.build();
+            table.with(Style::rounded());
+            cancellation.checkpoint()?;
+            writeln!(output, "{table}").map_err(Error::write_stdout)?;
+        }
+        OutputFormat::Csv => {
+            let mut writer = csv::Writer::from_writer(&mut output);
+            if cli.descriptions {
+                writer
+                    .write_record(["name", "description"])
+                    .map_err(Error::write_csv)?;
+                for target in targets {
+                    cancellation.checkpoint()?;
+                    writer
+                        .write_record([target.name, target.description])
+                        .map_err(Error::write_csv)?;
+                }
+            } else {
+                writer.write_record(["name"]).map_err(Error::write_csv)?;
+                for target in targets {
+                    cancellation.checkpoint()?;
+                    writer
+                        .write_record([target.name])
+                        .map_err(Error::write_csv)?;
+                }
+            }
+            writer.flush().map_err(Error::write_stdout)?;
+        }
     }
 
     output.flush().map_err(Error::write_stdout)

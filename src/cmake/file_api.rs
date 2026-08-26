@@ -1,6 +1,6 @@
 //! Typed parsing for `CMake` File API codemodel replies.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::cancellation::Cancellation;
 use crate::error::Error;
 
-use super::BuildTree;
+use super::{BuildTree, Target};
 
 const CLIENT_REPLY: &str = "client-cmake-ls";
 const CODEMODEL_REPLY: &str = "codemodel-v2";
@@ -70,12 +70,21 @@ struct Codemodel {
 
 #[derive(Debug, Deserialize)]
 struct Configuration {
-    targets: Vec<Target>,
+    targets: Vec<TargetReference>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Target {
+struct TargetReference {
     name: String,
+    #[serde(rename = "jsonFile")]
+    json_file: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct TargetObject {
+    name: String,
+    #[serde(rename = "type")]
+    target_type: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,7 +110,7 @@ impl BuildTree<'_> {
     pub(super) fn read_fresh_targets(
         &self,
         cancellation: &Cancellation,
-    ) -> Result<Option<BTreeSet<String>>, Error> {
+    ) -> Result<Option<Vec<Target>>, Error> {
         for attempt in 0..MAX_READ_ATTEMPTS {
             match self.read_fresh_targets_once(cancellation) {
                 Ok(targets) => return Ok(targets),
@@ -118,7 +127,7 @@ impl BuildTree<'_> {
     fn read_fresh_targets_once(
         &self,
         cancellation: &Cancellation,
-    ) -> Result<Option<BTreeSet<String>>, Error> {
+    ) -> Result<Option<Vec<Target>>, Error> {
         let reply_dir = self.build_dir.join(".cmake/api/v1/reply");
         let index_path = latest_index(&reply_dir, cancellation)?;
         let index_modified = modified(&index_path, "inspect File API reply index")?;
@@ -175,10 +184,7 @@ impl BuildTree<'_> {
     }
 
     /// Read target names from the latest File API reply.
-    pub(super) fn read_targets(
-        &self,
-        cancellation: &Cancellation,
-    ) -> Result<BTreeSet<String>, Error> {
+    pub(super) fn read_targets(&self, cancellation: &Cancellation) -> Result<Vec<Target>, Error> {
         for attempt in 0..MAX_READ_ATTEMPTS {
             match self.read_targets_once(cancellation) {
                 Ok(targets) => return Ok(targets),
@@ -192,7 +198,7 @@ impl BuildTree<'_> {
         unreachable!("the bounded read loop always returns")
     }
 
-    fn read_targets_once(&self, cancellation: &Cancellation) -> Result<BTreeSet<String>, Error> {
+    fn read_targets_once(&self, cancellation: &Cancellation) -> Result<Vec<Target>, Error> {
         let reply_dir = self.build_dir.join(".cmake/api/v1/reply");
         let index_path = latest_index(&reply_dir, cancellation)?;
         let index: ReplyIndex = read_json(&index_path, cancellation)?;
@@ -210,7 +216,7 @@ fn read_targets_from_response(
     index_path: &Path,
     response: Option<QueryResponse>,
     cancellation: &Cancellation,
-) -> Result<BTreeSet<String>, Error> {
+) -> Result<Vec<Target>, Error> {
     let response = response.ok_or_else(|| Error::FileApi {
         path: index_path.to_path_buf(),
         reason: format!("reply does not contain `{CODEMODEL_REPLY}`"),
@@ -234,16 +240,51 @@ fn read_targets_from_response(
         2,
     )?;
 
-    let mut targets = BTreeSet::new();
+    let mut targets = BTreeMap::new();
     for configuration in codemodel.configurations {
         cancellation.checkpoint()?;
-        for target in configuration.targets {
+        for reference in configuration.targets {
             cancellation.checkpoint()?;
-            targets.insert(target.name);
+            if targets.contains_key(&reference.name) {
+                continue;
+            }
+
+            let target_path = resolve_reference(reply_dir, &reference.json_file)?;
+            let target: TargetObject = read_json(&target_path, cancellation)?;
+            if target.name != reference.name {
+                return Err(Error::FileApi {
+                    path: target_path,
+                    reason: format!(
+                        "target reference names `{}`, but target object names `{}`",
+                        reference.name, target.name
+                    ),
+                });
+            }
+
+            targets.insert(
+                reference.name.clone(),
+                Target {
+                    name: reference.name,
+                    description: describe_target_type(&target.target_type),
+                },
+            );
         }
     }
 
-    Ok(targets)
+    Ok(targets.into_values().collect())
+}
+
+fn describe_target_type(target_type: &str) -> String {
+    match target_type {
+        "EXECUTABLE" => "executable".to_owned(),
+        "STATIC_LIBRARY" => "static library".to_owned(),
+        "SHARED_LIBRARY" => "shared library".to_owned(),
+        "MODULE_LIBRARY" => "module library".to_owned(),
+        "OBJECT_LIBRARY" => "object library".to_owned(),
+        "INTERFACE_LIBRARY" => "interface library".to_owned(),
+        "UTILITY" => "utility target".to_owned(),
+        other => other.to_ascii_lowercase().replace('_', " "),
+    }
 }
 
 fn reply_reference(
