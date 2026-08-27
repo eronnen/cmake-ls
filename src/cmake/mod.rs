@@ -2,6 +2,8 @@
 
 mod file_api;
 mod process;
+#[cfg(test)]
+mod tests;
 
 use std::fs::{self, OpenOptions};
 use std::path::Path;
