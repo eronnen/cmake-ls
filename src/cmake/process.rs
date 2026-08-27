@@ -279,3 +279,6 @@ fn spawn_process_group(command: &mut Command) -> io::Result<CmakeChild> {
 fn spawn_process_group(command: &mut Command) -> io::Result<CmakeChild> {
     command.group_spawn()
 }
+
+#[cfg(test)]
+mod tests;

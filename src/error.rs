@@ -139,3 +139,149 @@ impl Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::Error;
+
+    #[test]
+    fn recognizes_missing_reply_files() {
+        let missing = Error::io(
+            "read File API reply",
+            PathBuf::from("reply/index.json"),
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        let denied = Error::io(
+            "read File API reply",
+            PathBuf::from("reply/index.json"),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+
+        assert!(missing.is_not_found());
+        assert!(!denied.is_not_found());
+        assert!(!Error::Interrupted.is_not_found());
+    }
+
+    #[test]
+    fn recognizes_interruptions() {
+        assert!(Error::Interrupted.is_interrupted());
+        assert!(!Error::write_stdout(io::Error::from(io::ErrorKind::BrokenPipe)).is_interrupted());
+    }
+
+    #[test]
+    fn recognizes_closed_output_pipes() {
+        let stdout = Error::write_stdout(io::Error::from(io::ErrorKind::BrokenPipe));
+        let stdout_other = Error::write_stdout(io::Error::from(io::ErrorKind::WriteZero));
+        let csv = Error::write_csv(csv::Error::from(io::Error::from(io::ErrorKind::BrokenPipe)));
+        let csv_other =
+            Error::write_csv(csv::Error::from(io::Error::from(io::ErrorKind::WriteZero)));
+
+        assert!(stdout.is_broken_pipe());
+        assert!(!stdout_other.is_broken_pipe());
+        assert!(csv.is_broken_pipe());
+        assert!(!csv_other.is_broken_pipe());
+        assert!(!Error::Interrupted.is_broken_pipe());
+    }
+
+    #[test]
+    fn describes_filesystem_and_build_directory_problems() {
+        let io_error = Error::io(
+            "inspect build directory",
+            PathBuf::from("build"),
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        let invalid = Error::InvalidBuildDirectory {
+            path: PathBuf::from("build"),
+            reason: "path is not a directory",
+        };
+
+        assert!(
+            io_error
+                .to_string()
+                .starts_with("failed to inspect build directory `build`: ")
+        );
+        assert_eq!(
+            invalid.to_string(),
+            "invalid CMake build directory `build`: path is not a directory"
+        );
+    }
+
+    #[test]
+    fn describes_cmake_process_problems() {
+        let start = Error::StartCmake {
+            path: PathBuf::from("build"),
+            source: io::Error::from(io::ErrorKind::NotFound),
+        };
+
+        assert!(
+            start
+                .to_string()
+                .starts_with("failed to run `cmake` for `build`: ")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn describes_cmake_failures_with_captured_output() {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .status()
+            .expect("run shell");
+        let failure = Error::CmakeFailed {
+            path: PathBuf::from("build"),
+            status,
+            output: "\nCMake stderr:\nboom".to_owned(),
+        };
+        let message = failure.to_string();
+
+        assert!(message.starts_with("CMake configuration failed for `build` with "));
+        assert!(message.ends_with("\nCMake stderr:\nboom"));
+    }
+
+    #[test]
+    fn describes_reply_parsing_problems() {
+        let json = Error::Json {
+            path: PathBuf::from("reply/index.json"),
+            source: serde_json::from_str::<serde_json::Value>("{invalid")
+                .expect_err("invalid JSON"),
+        };
+        let file_api = Error::FileApi {
+            path: PathBuf::from("reply"),
+            reason: "no reply index was produced".to_owned(),
+        };
+
+        assert!(
+            json.to_string()
+                .starts_with("failed to parse CMake File API reply `reply/index.json`: ")
+        );
+        assert_eq!(
+            file_api.to_string(),
+            "invalid CMake File API response in `reply`: no reply index was produced"
+        );
+    }
+
+    #[test]
+    fn describes_output_problems() {
+        let stdout = Error::write_stdout(io::Error::from(io::ErrorKind::BrokenPipe));
+        let csv = Error::write_csv(csv::Error::from(io::Error::from(io::ErrorKind::BrokenPipe)));
+
+        assert!(
+            stdout
+                .to_string()
+                .starts_with("failed to write target list to stdout: ")
+        );
+        assert!(
+            csv.to_string()
+                .starts_with("failed to encode target list as CSV: ")
+        );
+        assert!(
+            Error::InstallInterruptHandler(ctrlc::Error::MultipleHandlers)
+                .to_string()
+                .starts_with("failed to install Ctrl+C handler: ")
+        );
+        assert_eq!(Error::Interrupted.to_string(), "interrupted");
+    }
+}

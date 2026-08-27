@@ -43,6 +43,12 @@ impl Cancellation {
         self.interrupt_count.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Record an interrupt without delivering a signal.
+    #[cfg(test)]
+    pub(crate) fn interrupt(&self) {
+        self.record_interrupt();
+    }
+
     /// Stop the current operation if cancellation has been requested.
     pub fn checkpoint(&self) -> Result<(), Error> {
         self.checkpoint_impl(true)
