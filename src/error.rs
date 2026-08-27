@@ -122,6 +122,19 @@ impl Error {
         )
     }
 
+    /// Whether the error only means the cached File API reply is unusable.
+    ///
+    /// Such errors are resolved by letting `CMake` regenerate the reply, so
+    /// callers may fall back to reconfiguring the build tree. Every other
+    /// error is reported to the user instead.
+    pub fn is_unusable_reply(&self) -> bool {
+        match self {
+            Self::FileApi { .. } | Self::Json { .. } => true,
+            Self::Io { source, .. } => source.kind() == io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+
     /// Whether the operation was interrupted by the user.
     pub const fn is_interrupted(&self) -> bool {
         matches!(self, Self::Interrupted)
@@ -137,5 +150,48 @@ impl Error {
             ),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::Error;
+
+    #[test]
+    fn classifies_regenerable_reply_failures() {
+        assert!(
+            Error::FileApi {
+                path: PathBuf::from("reply"),
+                reason: "no reply index".to_owned(),
+            }
+            .is_unusable_reply()
+        );
+        assert!(
+            Error::io(
+                "read File API reply",
+                PathBuf::from("index.json"),
+                io::Error::from(io::ErrorKind::NotFound),
+            )
+            .is_unusable_reply()
+        );
+    }
+
+    #[test]
+    fn reports_failures_that_regenerating_cannot_fix() {
+        assert!(
+            !Error::io(
+                "read File API reply",
+                PathBuf::from("index.json"),
+                io::Error::from(io::ErrorKind::PermissionDenied),
+            )
+            .is_unusable_reply()
+        );
+        assert!(!Error::Interrupted.is_unusable_reply());
+        assert!(
+            !Error::write_stdout(io::Error::from(io::ErrorKind::BrokenPipe)).is_unusable_reply()
+        );
     }
 }

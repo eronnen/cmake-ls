@@ -45,8 +45,9 @@ impl<'a> BuildTree<'a> {
         if !refresh {
             match self.read_fresh_targets(cancellation) {
                 Ok(Some(targets)) => return Ok(targets),
-                Err(error) if error.is_interrupted() => return Err(error),
-                Ok(None) | Err(_) => {}
+                Ok(None) => {}
+                Err(error) if error.is_unusable_reply() => {}
+                Err(error) => return Err(error),
             }
         }
 
