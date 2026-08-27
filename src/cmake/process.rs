@@ -160,11 +160,26 @@ impl BuildTree<'_> {
     ) -> Result<ExitStatus, Error> {
         let wait_result = self.wait_for_exit(child, cancellation);
         if wait_result.is_err() {
-            let _ = self.kill_process_group(child);
-            let _ = child.wait();
+            self.clean_up_process_group(child);
         }
 
         wait_result
+    }
+
+    /// Terminate and reap `CMake` after the wait loop failed.
+    ///
+    /// The failure that triggered the cleanup is reported to the caller, so
+    /// cleanup failures are reported as warnings rather than replacing it.
+    fn clean_up_process_group(&self, child: &mut CmakeChild) {
+        if let Err(error) = self.kill_process_group(child) {
+            eprintln!("cmake-ls: warning: {error}");
+            return;
+        }
+
+        if let Err(source) = child.wait() {
+            let error = Error::io("reap CMake process", self.build_dir.into(), source);
+            eprintln!("cmake-ls: warning: {error}");
+        }
     }
 
     fn wait_for_exit(
@@ -249,8 +264,12 @@ impl BuildTree<'_> {
 
 #[cfg(unix)]
 fn signal_process_group(child: &CmakeChild, signal: Signal) -> io::Result<()> {
-    let process_group =
-        i32::try_from(child.id()).expect("Unix process identifiers are representable as i32");
+    let process_group = i32::try_from(child.id()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CMake process identifier does not fit a process group identifier",
+        )
+    })?;
 
     match killpg(Pid::from_raw(process_group), signal) {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
