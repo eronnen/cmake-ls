@@ -41,6 +41,13 @@ enum OutputStream {
 }
 
 impl OutputStream {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+
     const fn create_action(self) -> &'static str {
         match self {
             Self::Stdout => "create CMake stdout capture",
@@ -93,21 +100,13 @@ impl BuildTree<'_> {
             return Ok(());
         }
 
-        let stdout =
-            self.read_output_capture(&mut stdout_capture, OutputStream::Stdout, cancellation)?;
-        let stderr =
-            self.read_output_capture(&mut stderr_capture, OutputStream::Stderr, cancellation)?;
-        let stdout = String::from_utf8_lossy(&stdout);
-        let stderr = String::from_utf8_lossy(&stderr);
         let mut details = String::new();
-
-        if !stdout.trim().is_empty() {
-            details.push_str("\nCMake stdout:\n");
-            details.push_str(stdout.trim_end());
-        }
-        if !stderr.trim().is_empty() {
-            details.push_str("\nCMake stderr:\n");
-            details.push_str(stderr.trim_end());
+        for (stream, capture) in [
+            (OutputStream::Stdout, &mut stdout_capture),
+            (OutputStream::Stderr, &mut stderr_capture),
+        ] {
+            let captured = self.read_output_capture(capture, stream, cancellation)?;
+            append_captured_output(&mut details, stream, &String::from_utf8_lossy(&captured));
         }
 
         Err(Error::CmakeFailed {
@@ -118,11 +117,10 @@ impl BuildTree<'_> {
     }
 
     fn create_output_capture(&self, stream: OutputStream) -> Result<(File, Stdio), Error> {
-        let capture = tempfile()
-            .map_err(|source| Error::io(stream.create_action(), self.build_dir.into(), source))?;
+        let capture = tempfile().map_err(self.build_dir_error(stream.create_action()))?;
         let target = capture
             .try_clone()
-            .map_err(|source| Error::io(stream.clone_action(), self.build_dir.into(), source))?;
+            .map_err(self.build_dir_error(stream.clone_action()))?;
 
         Ok((capture, Stdio::from(target)))
     }
@@ -135,7 +133,7 @@ impl BuildTree<'_> {
     ) -> Result<Vec<u8>, Error> {
         capture
             .rewind()
-            .map_err(|source| Error::io(stream.rewind_action(), self.build_dir.into(), source))?;
+            .map_err(self.build_dir_error(stream.rewind_action()))?;
 
         let mut output = Vec::new();
         let mut buffer = vec![0; 64 * 1024];
@@ -143,7 +141,7 @@ impl BuildTree<'_> {
             cancellation.checkpoint()?;
             let read = capture
                 .read(&mut buffer)
-                .map_err(|source| Error::io(stream.read_action(), self.build_dir.into(), source))?;
+                .map_err(self.build_dir_error(stream.read_action()))?;
             if read == 0 {
                 break;
             }
@@ -180,7 +178,7 @@ impl BuildTree<'_> {
 
             if let Some(status) = child
                 .try_wait()
-                .map_err(|source| Error::io("poll CMake process", self.build_dir.into(), source))?
+                .map_err(self.build_dir_error("poll CMake process"))?
             {
                 return if interrupt_deadline.is_some() {
                     Err(Error::Interrupted)
@@ -207,13 +205,8 @@ impl BuildTree<'_> {
 
     #[cfg(unix)]
     fn request_interrupt(&self, child: &CmakeChild) -> Result<(), Error> {
-        signal_process_group(child, Signal::SIGINT).map_err(|source| {
-            Error::io(
-                "interrupt CMake process group",
-                self.build_dir.into(),
-                source,
-            )
-        })
+        signal_process_group(child, Signal::SIGINT)
+            .map_err(self.build_dir_error("interrupt CMake process group"))
     }
 
     #[cfg(windows)]
@@ -223,13 +216,8 @@ impl BuildTree<'_> {
 
     #[cfg(unix)]
     fn kill_process_group(&self, child: &CmakeChild) -> Result<(), Error> {
-        signal_process_group(child, Signal::SIGKILL).map_err(|source| {
-            Error::io(
-                "terminate CMake process group",
-                self.build_dir.into(),
-                source,
-            )
-        })
+        signal_process_group(child, Signal::SIGKILL)
+            .map_err(self.build_dir_error("terminate CMake process group"))
     }
 
     #[cfg(windows)]
@@ -237,14 +225,20 @@ impl BuildTree<'_> {
         child
             .kill()
             .or_else(ignore_finished_process)
-            .map_err(|source| {
-                Error::io(
-                    "terminate CMake process group",
-                    self.build_dir.into(),
-                    source,
-                )
-            })
+            .map_err(self.build_dir_error("terminate CMake process group"))
     }
+}
+
+fn append_captured_output(details: &mut String, stream: OutputStream, captured: &str) {
+    if captured.trim().is_empty() {
+        return;
+    }
+
+    details.push('\n');
+    details.push_str("CMake ");
+    details.push_str(stream.label());
+    details.push_str(":\n");
+    details.push_str(captured.trim_end());
 }
 
 #[cfg(unix)]

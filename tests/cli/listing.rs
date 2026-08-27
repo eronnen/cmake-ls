@@ -1,6 +1,9 @@
-use std::process::Stdio;
+use std::process::Output;
 
-use super::support::{TestProject, assert_project_targets, assert_success};
+use super::support::{
+    EXPECTED_TARGETS, QUERY_DIRECTORY, TestProject, assert_contains_all, assert_project_targets,
+    assert_success,
+};
 
 #[test]
 fn lists_buildable_targets_from_the_default_build_directory() {
@@ -12,26 +15,10 @@ fn lists_buildable_targets_from_the_default_build_directory() {
 
     assert_project_targets(&output);
     assert!(output.stderr.is_empty());
-    assert!(
-        project
-            .build_path(".cmake/api/v1/query/client-cmake-ls/codemodel-v2")
-            .is_file()
-    );
-    assert!(
-        project
-            .build_path(".cmake/api/v1/query/client-cmake-ls/cmakeFiles-v1")
-            .is_file()
-    );
-    assert!(
-        !debug_build
-            .join(".cmake/api/v1/query/client-cmake-ls")
-            .exists()
-    );
-    assert!(
-        !release_build
-            .join(".cmake/api/v1/query/client-cmake-ls")
-            .exists()
-    );
+    assert!(project.query_path("codemodel-v2").is_file());
+    assert!(project.query_path("cmakeFiles-v1").is_file());
+    assert!(!debug_build.join(QUERY_DIRECTORY).exists());
+    assert!(!release_build.join(QUERY_DIRECTORY).exists());
 }
 
 #[test]
@@ -42,16 +29,8 @@ fn falls_back_to_the_debug_build_directory_before_release() {
     let output = project.run_from_default_build_directory();
 
     assert_project_targets(&output);
-    assert!(
-        project
-            .build_path(".cmake/api/v1/query/client-cmake-ls")
-            .is_dir()
-    );
-    assert!(
-        !release_build
-            .join(".cmake/api/v1/query/client-cmake-ls")
-            .exists()
-    );
+    assert!(project.query_dir().is_dir());
+    assert!(!release_build.join(QUERY_DIRECTORY).exists());
 }
 
 #[test]
@@ -61,11 +40,7 @@ fn falls_back_to_the_release_build_directory() {
     let output = project.run_from_default_build_directory();
 
     assert_project_targets(&output);
-    assert!(
-        project
-            .build_path(".cmake/api/v1/query/client-cmake-ls")
-            .is_dir()
-    );
+    assert!(project.query_dir().is_dir());
 }
 
 #[test]
@@ -81,25 +56,17 @@ fn accepts_an_explicit_build_directory_with_spaces() {
 fn long_plain_listing_includes_target_descriptions() {
     let project = TestProject::configured();
 
-    let output = project
-        .command()
-        .arg("--long")
-        .output()
-        .expect("run cmake-ls");
+    let output = project.run_with_args(&["--long"]);
 
     assert_success(&output);
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");
     let targets: Vec<_> = stdout.lines().collect();
-    for expected in [
-        "app\texecutable",
-        "core\tstatic library",
-        "generate\tutility target",
-    ] {
-        assert!(
-            targets.contains(&expected),
-            "long target list does not contain `{expected}`: {targets:?}"
-        );
-    }
+    let expected: Vec<_> = EXPECTED_TARGETS
+        .iter()
+        .map(|(name, description)| format!("{name}\t{description}"))
+        .collect();
+    let expected: Vec<_> = expected.iter().map(String::as_str).collect();
+    assert_contains_all(&targets, &expected, "long target list");
     assert!(output.stderr.is_empty());
 }
 
@@ -107,22 +74,14 @@ fn long_plain_listing_includes_target_descriptions() {
 fn long_table_listing_includes_target_descriptions() {
     let project = TestProject::configured();
 
-    let output = project
-        .command()
-        .args(["--long", "--format", "table"])
-        .output()
-        .expect("run cmake-ls");
+    let output = project.run_with_args(&["--long", "--format", "table"]);
 
     assert_success(&output);
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");
     assert!(stdout.contains('╭'));
     assert!(stdout.contains("Target"));
     assert!(stdout.contains("Description"));
-    for (name, description) in [
-        ("app", "executable"),
-        ("core", "static library"),
-        ("generate", "utility target"),
-    ] {
+    for (name, description) in EXPECTED_TARGETS {
         assert!(
             stdout
                 .lines()
@@ -137,54 +96,18 @@ fn long_table_listing_includes_target_descriptions() {
 fn long_csv_output_is_nushell_compatible() {
     let project = TestProject::configured();
 
-    let short_output = project
-        .command()
-        .args(["--format", "csv"])
-        .output()
-        .expect("run cmake-ls");
+    let short_output = project.run_with_args(&["--format", "csv"]);
 
     assert_success(&short_output);
-    let mut short_reader = csv::Reader::from_reader(short_output.stdout.as_slice());
-    assert!(
-        short_reader
-            .headers()
-            .expect("short CSV headers")
-            .iter()
-            .eq(["name"])
-    );
-    assert!(
-        short_reader
-            .records()
-            .all(|record| { record.expect("short CSV record").iter().count() == 1 })
-    );
+    let short_records = csv_records(&short_output, &["name"]);
+    assert!(short_records.iter().all(|record| record.len() == 1));
 
-    let output = project
-        .command()
-        .args(["--long", "--format", "csv"])
-        .output()
-        .expect("run cmake-ls");
+    let output = project.run_with_args(&["--long", "--format", "csv"]);
 
     assert_success(&output);
-    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
-    assert!(
-        reader
-            .headers()
-            .expect("CSV headers")
-            .iter()
-            .eq(["name", "description"])
-    );
-    let targets: Vec<_> = reader
-        .records()
-        .map(|record| {
-            let record = record.expect("CSV record");
-            (record[0].to_owned(), record[1].to_owned())
-        })
-        .collect();
-    for expected in [
-        ("app".to_owned(), "executable".to_owned()),
-        ("core".to_owned(), "static library".to_owned()),
-        ("generate".to_owned(), "utility target".to_owned()),
-    ] {
+    let targets = csv_records(&output, &["name", "description"]);
+    for (name, description) in EXPECTED_TARGETS {
+        let expected = vec![name.to_owned(), description.to_owned()];
         assert!(
             targets.contains(&expected),
             "CSV target list does not contain `{expected:?}`: {targets:?}"
@@ -193,15 +116,33 @@ fn long_csv_output_is_nushell_compatible() {
     assert!(output.stderr.is_empty());
 }
 
+/// Parse CSV output, asserting that it starts with the expected header record.
+fn csv_records(output: &Output, headers: &[&str]) -> Vec<Vec<String>> {
+    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+    assert!(
+        reader
+            .headers()
+            .expect("CSV headers")
+            .iter()
+            .eq(headers.iter().copied())
+    );
+
+    reader
+        .records()
+        .map(|record| {
+            record
+                .expect("CSV record")
+                .iter()
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
 #[test]
 fn treats_a_closed_stdout_pipe_as_normal_termination() {
     let project = TestProject::configured();
-    let mut child = project
-        .command()
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start cmake-ls");
+    let mut child = project.spawn_with_piped_output();
     drop(child.stdout.take().expect("take stdout pipe"));
 
     let output = child.wait_with_output().expect("wait for cmake-ls");

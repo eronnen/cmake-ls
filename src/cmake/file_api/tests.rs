@@ -1,20 +1,20 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tempfile::tempdir;
 
 use crate::cancellation::Cancellation;
 
-use super::{BuildTree, Version, describe_target_type, resolve_reference, validate_version};
+use super::{
+    BuildTree, Codemodel, Version, describe_target_type, resolve_reference, validate_version,
+};
 
 #[test]
 fn accepts_codemodel_v2() {
-    let result = validate_version(
+    let result = validate_version::<Codemodel>(
         Path::new("codemodel.json"),
         "codemodel",
         &Version { major: 2, minor: 9 },
-        "codemodel",
-        2,
     );
 
     assert!(result.is_ok());
@@ -22,12 +22,10 @@ fn accepts_codemodel_v2() {
 
 #[test]
 fn rejects_other_object_kinds() {
-    let result = validate_version(
+    let result = validate_version::<Codemodel>(
         Path::new("cache.json"),
         "cache",
         &Version { major: 2, minor: 0 },
-        "codemodel",
-        2,
     );
 
     assert!(result.is_err());
@@ -35,12 +33,10 @@ fn rejects_other_object_kinds() {
 
 #[test]
 fn rejects_other_codemodel_versions() {
-    let result = validate_version(
+    let result = validate_version::<Codemodel>(
         Path::new("codemodel.json"),
         "codemodel",
         &Version { major: 3, minor: 0 },
-        "codemodel",
-        2,
     );
 
     assert!(result.is_err());
@@ -130,9 +126,7 @@ fn accepts_an_empty_target_list() {
 #[test]
 fn rejects_a_missing_client_response() {
     let build_dir = tempdir().expect("create temporary build directory");
-    let reply_dir = build_dir.path().join(".cmake/api/v1/reply");
-    fs::create_dir_all(&reply_dir).expect("create reply directory");
-    fs::write(reply_dir.join("index-test.json"), r#"{ "reply": {} }"#).expect("write index");
+    write_index(build_dir.path(), r#"{ "reply": {} }"#);
 
     let error = BuildTree::new(build_dir.path())
         .read_targets(&Cancellation::default())
@@ -144,9 +138,7 @@ fn rejects_a_missing_client_response() {
 #[test]
 fn reports_malformed_json() {
     let build_dir = tempdir().expect("create temporary build directory");
-    let reply_dir = build_dir.path().join(".cmake/api/v1/reply");
-    fs::create_dir_all(&reply_dir).expect("create reply directory");
-    fs::write(reply_dir.join("index-test.json"), "{invalid").expect("write index");
+    write_index(build_dir.path(), "{invalid");
 
     let error = BuildTree::new(build_dir.path())
         .read_targets(&Cancellation::default())
@@ -155,11 +147,18 @@ fn reports_malformed_json() {
     assert!(error.to_string().contains("failed to parse"));
 }
 
-fn write_reply(build_dir: &Path, codemodel: &str) {
+/// Write a reply index into a fresh reply directory and return that directory.
+fn write_index(build_dir: &Path, index: &str) -> PathBuf {
     let reply_dir = build_dir.join(".cmake/api/v1/reply");
     fs::create_dir_all(&reply_dir).expect("create reply directory");
-    fs::write(
-        reply_dir.join("index-test.json"),
+    fs::write(reply_dir.join("index-test.json"), index).expect("write index");
+
+    reply_dir
+}
+
+fn write_reply(build_dir: &Path, codemodel: &str) {
+    let reply_dir = write_index(
+        build_dir,
         r#"{
             "reply": {
                 "client-cmake-ls": {
@@ -171,8 +170,7 @@ fn write_reply(build_dir: &Path, codemodel: &str) {
                 }
             }
         }"#,
-    )
-    .expect("write index");
+    );
     fs::write(reply_dir.join("codemodel-test.json"), codemodel).expect("write codemodel");
 
     let codemodel: serde_json::Value = serde_json::from_str(codemodel).expect("parse codemodel");
