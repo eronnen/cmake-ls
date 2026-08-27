@@ -10,10 +10,10 @@ use serde::Deserialize;
 use crate::cancellation::Cancellation;
 use crate::error::Error;
 
-use super::{BuildTree, Target};
+use super::{BuildTree, CLIENT_NAME, Target};
 
-const CLIENT_REPLY: &str = "client-cmake-ls";
 const CODEMODEL_REPLY: &str = "codemodel-v2";
+const CMAKE_FILES_REPLY: &str = "cmakeFiles-v1";
 const MAX_READ_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Deserialize)]
@@ -61,11 +61,35 @@ struct Version {
     minor: u64,
 }
 
+/// A File API object that identifies its own kind and version.
+trait ReplyObject {
+    /// The object kind expected in the reply.
+    const KIND: &'static str;
+    /// The object major version supported by this crate.
+    const MAJOR_VERSION: u64;
+
+    fn kind(&self) -> &str;
+    fn version(&self) -> &Version;
+}
+
 #[derive(Debug, Deserialize)]
 struct Codemodel {
     kind: String,
     version: Version,
     configurations: Vec<Configuration>,
+}
+
+impl ReplyObject for Codemodel {
+    const KIND: &'static str = "codemodel";
+    const MAJOR_VERSION: u64 = 2;
+
+    fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    fn version(&self) -> &Version {
+        &self.version
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +119,19 @@ struct CmakeFiles {
     inputs: Vec<CmakeInput>,
 }
 
+impl ReplyObject for CmakeFiles {
+    const KIND: &'static str = "cmakeFiles";
+    const MAJOR_VERSION: u64 = 1;
+
+    fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    fn version(&self) -> &Version {
+        &self.version
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct CmakeFilePaths {
     source: PathBuf,
@@ -111,24 +148,14 @@ impl BuildTree<'_> {
         &self,
         cancellation: &Cancellation,
     ) -> Result<Option<Vec<Target>>, Error> {
-        for attempt in 0..MAX_READ_ATTEMPTS {
-            match self.read_fresh_targets_once(cancellation) {
-                Ok(targets) => return Ok(targets),
-                Err(error) if error.is_not_found() && attempt + 1 < MAX_READ_ATTEMPTS => {
-                    std::thread::yield_now();
-                }
-                Err(error) => return Err(error),
-            }
-        }
-
-        unreachable!("the bounded read loop always returns")
+        retry_replaced_replies(|| self.read_fresh_targets_once(cancellation))
     }
 
     fn read_fresh_targets_once(
         &self,
         cancellation: &Cancellation,
     ) -> Result<Option<Vec<Target>>, Error> {
-        let reply_dir = self.build_dir.join(".cmake/api/v1/reply");
+        let reply_dir = self.reply_dir();
         let index_path = latest_index(&reply_dir, cancellation)?;
         let index_modified = modified(&index_path, "inspect File API reply index")?;
         let index: ReplyIndex = read_json(&index_path, cancellation)?;
@@ -140,23 +167,12 @@ impl BuildTree<'_> {
         let Some(cmake_files_response) = client.cmake_files else {
             return Ok(None);
         };
-        let cmake_files_reference =
-            reply_reference(cmake_files_response, &index_path, "cmakeFiles-v1")?;
-        validate_version(
+        let cmake_files: CmakeFiles = read_referenced_object(
             &reply_dir,
-            &cmake_files_reference.kind,
-            &cmake_files_reference.version,
-            "cmakeFiles",
-            1,
-        )?;
-        let cmake_files_path = resolve_reference(&reply_dir, &cmake_files_reference.json_file)?;
-        let cmake_files: CmakeFiles = read_json(&cmake_files_path, cancellation)?;
-        validate_version(
-            &cmake_files_path,
-            &cmake_files.kind,
-            &cmake_files.version,
-            "cmakeFiles",
-            1,
+            &index_path,
+            Some(cmake_files_response),
+            CMAKE_FILES_REPLY,
+            cancellation,
         )?;
 
         let verify_globs_path = self.build_dir.join("CMakeFiles/VerifyGlobs.cmake");
@@ -185,30 +201,59 @@ impl BuildTree<'_> {
 
     /// Read target names from the latest File API reply.
     pub(super) fn read_targets(&self, cancellation: &Cancellation) -> Result<Vec<Target>, Error> {
-        for attempt in 0..MAX_READ_ATTEMPTS {
-            match self.read_targets_once(cancellation) {
-                Ok(targets) => return Ok(targets),
-                Err(error) if error.is_not_found() && attempt + 1 < MAX_READ_ATTEMPTS => {
-                    std::thread::yield_now();
-                }
-                Err(error) => return Err(error),
-            }
-        }
-
-        unreachable!("the bounded read loop always returns")
+        retry_replaced_replies(|| self.read_targets_once(cancellation))
     }
 
     fn read_targets_once(&self, cancellation: &Cancellation) -> Result<Vec<Target>, Error> {
-        let reply_dir = self.build_dir.join(".cmake/api/v1/reply");
+        let reply_dir = self.reply_dir();
         let index_path = latest_index(&reply_dir, cancellation)?;
         let index: ReplyIndex = read_json(&index_path, cancellation)?;
 
         let client = index.reply.client.ok_or_else(|| Error::FileApi {
             path: index_path.clone(),
-            reason: format!("reply does not contain `{CLIENT_REPLY}`"),
+            reason: format!("reply does not contain `{CLIENT_NAME}`"),
         })?;
         read_targets_from_response(&reply_dir, &index_path, client.codemodel, cancellation)
     }
+}
+
+/// Retry `read` while `CMake` replaces reply files that vanish mid-read.
+fn retry_replaced_replies<T>(mut read: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    for attempt in 0..MAX_READ_ATTEMPTS {
+        match read() {
+            Err(error) if error.is_not_found() && attempt + 1 < MAX_READ_ATTEMPTS => {
+                std::thread::yield_now();
+            }
+            result => return result,
+        }
+    }
+
+    unreachable!("the bounded read loop always returns")
+}
+
+/// Follow an index reference and read the object it names, validating both ends.
+fn read_referenced_object<T>(
+    reply_dir: &Path,
+    index_path: &Path,
+    response: Option<QueryResponse>,
+    query: &str,
+    cancellation: &Cancellation,
+) -> Result<T, Error>
+where
+    T: ReplyObject + for<'de> Deserialize<'de>,
+{
+    let response = response.ok_or_else(|| Error::FileApi {
+        path: index_path.to_path_buf(),
+        reason: format!("reply does not contain `{query}`"),
+    })?;
+    let reference = reply_reference(response, index_path, query)?;
+    validate_version::<T>(reply_dir, &reference.kind, &reference.version)?;
+
+    let object_path = resolve_reference(reply_dir, &reference.json_file)?;
+    let object: T = read_json(&object_path, cancellation)?;
+    validate_version::<T>(&object_path, object.kind(), object.version())?;
+
+    Ok(object)
 }
 
 fn read_targets_from_response(
@@ -217,27 +262,12 @@ fn read_targets_from_response(
     response: Option<QueryResponse>,
     cancellation: &Cancellation,
 ) -> Result<Vec<Target>, Error> {
-    let response = response.ok_or_else(|| Error::FileApi {
-        path: index_path.to_path_buf(),
-        reason: format!("reply does not contain `{CODEMODEL_REPLY}`"),
-    })?;
-    let reference = reply_reference(response, index_path, CODEMODEL_REPLY)?;
-
-    validate_version(
+    let codemodel: Codemodel = read_referenced_object(
         reply_dir,
-        &reference.kind,
-        &reference.version,
-        "codemodel",
-        2,
-    )?;
-    let codemodel_path = resolve_reference(reply_dir, &reference.json_file)?;
-    let codemodel: Codemodel = read_json(&codemodel_path, cancellation)?;
-    validate_version(
-        &codemodel_path,
-        &codemodel.kind,
-        &codemodel.version,
-        "codemodel",
-        2,
+        index_path,
+        response,
+        CODEMODEL_REPLY,
+        cancellation,
     )?;
 
     let mut targets = BTreeMap::new();
@@ -392,13 +422,13 @@ where
     }
 }
 
-fn validate_version(
-    path: &Path,
-    kind: &str,
-    version: &Version,
-    expected_kind: &str,
-    expected_major: u64,
-) -> Result<(), Error> {
+fn validate_version<T>(path: &Path, kind: &str, version: &Version) -> Result<(), Error>
+where
+    T: ReplyObject,
+{
+    let expected_kind = T::KIND;
+    let expected_major = T::MAJOR_VERSION;
+
     if kind != expected_kind {
         return Err(Error::FileApi {
             path: path.to_path_buf(),

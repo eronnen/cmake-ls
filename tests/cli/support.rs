@@ -1,12 +1,21 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use tempfile::{TempDir, tempdir};
+
+pub const QUERY_DIRECTORY: &str = ".cmake/api/v1/query/client-cmake-ls";
+
+/// The buildable fixture targets with the descriptions `cmake-ls` reports.
+pub const EXPECTED_TARGETS: [(&str, &str); 3] = [
+    ("app", "executable"),
+    ("core", "static library"),
+    ("generate", "utility target"),
+];
 
 const PROJECT: &str = r"
 cmake_minimum_required(VERSION 3.14)
@@ -71,7 +80,20 @@ impl TestProject {
     }
 
     pub fn run(&self) -> Output {
-        self.command().output().expect("run cmake-ls")
+        self.run_with_args(&[])
+    }
+
+    pub fn run_with_args(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().expect("run cmake-ls")
+    }
+
+    /// Start `cmake-ls` with both output streams captured through pipes.
+    pub fn spawn_with_piped_output(&self) -> Child {
+        self.command()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start cmake-ls")
     }
 
     pub fn run_from_default_build_directory(&self) -> Output {
@@ -83,6 +105,15 @@ impl TestProject {
 
     pub fn build_path(&self, path: impl AsRef<Path>) -> PathBuf {
         self.build_dir.join(path)
+    }
+
+    /// The client query directory inside this project's build tree.
+    pub fn query_dir(&self) -> PathBuf {
+        self.build_path(QUERY_DIRECTORY)
+    }
+
+    pub fn query_path(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.query_dir().join(path)
     }
 
     pub fn replace_cmake_lists(&self, contents: &str) {
@@ -102,12 +133,26 @@ impl TestProject {
 }
 
 pub fn assert_success(output: &Output) {
+    assert_command_success("cmake-ls", output);
+}
+
+fn assert_command_success(command: &str, output: &Output) {
     assert!(
         output.status.success(),
-        "cmake-ls failed:\nstdout:\n{}\nstderr:\n{}",
+        "{command} failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Assert that every expected item appears in `items`.
+pub fn assert_contains_all(items: &[&str], expected: &[&str], description: &str) {
+    for value in expected {
+        assert!(
+            items.contains(value),
+            "{description} does not contain `{value}`: {items:?}"
+        );
+    }
 }
 
 pub fn assert_project_targets(output: &Output) {
@@ -120,12 +165,8 @@ pub fn assert_project_targets(output: &Output) {
         targets.windows(2).all(|pair| pair[0] < pair[1]),
         "target list is not sorted and unique: {targets:?}"
     );
-    for expected in ["app", "core", "generate"] {
-        assert!(
-            targets.contains(&expected),
-            "target list does not contain `{expected}`: {targets:?}"
-        );
-    }
+    let names: Vec<_> = EXPECTED_TARGETS.iter().map(|(name, _)| *name).collect();
+    assert_contains_all(&targets, &names, "target list");
     assert!(
         !targets.contains(&"headers"),
         "target list contains non-buildable interface target: {targets:?}"
@@ -168,10 +209,5 @@ fn configure_project(source_dir: &Path, build_dir: &Path) {
         .output()
         .expect("run CMake");
 
-    assert!(
-        output.status.success(),
-        "CMake failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_command_success("CMake", &output);
 }
